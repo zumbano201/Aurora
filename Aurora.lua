@@ -66,7 +66,7 @@ rect("Frame",panel,0,36,652,1,red,0)
 rect("Frame",panel,147,37,1,387,"321722",0)
 local mini=button(bar,"−",585,6,26,24,"43131D",ink,16)
 local close=button(bar,"×",617,6,26,24,"921D30",ink,17)
-label(panel,"v2   ·   Ctrl esquerdo",10,392,128,22,11,dim,false,true)
+label(panel,"v2.1 ·   Ctrl esquerdo",10,392,128,22,11,dim,false,true)
 local status=label(bar,"Desligado",158,0,310,36,12,dim,false)
 local power=button(bar,"Ligar",480,6,96,24,"B31E38",ink,13)
 local pages,tabs={},{}
@@ -155,7 +155,7 @@ local function note(i,text)
     l.TextTruncate=Enum.TextTruncate.None l.TextWrapped=true
     return l
 end
-local cfg={walk=true,delay=12,radius=180,coins=55}
+local cfg={teleport=true,delay=12,radius=500,coins=55}
 local function check(i,key,title,hint)
     local r=row(i,52,"TextButton")
     label(r,title,12,5,398,21,14,ink,true)
@@ -250,12 +250,46 @@ local groups={
     gifts={{"Rewards","Chests"},{"Reward","Chest"}},
     events={{"Raids","Trials","Events"},{"Raid","Trial","RaidBeacon"}}
 }
+-- Busca complementar apenas ao abrir os menus ou pedir diagnóstico.
+local function landmarks(kind,list)
+    local words=kind=="stars" and {"star","summon","estrela","invoca","gacha"} or {"chest","reward","recompensa","baú","bau"}
+    local seen={}
+    for _,obj in ipairs(list) do seen[obj]=true end
+    for _,v in ipairs(world:GetDescendants()) do
+        local text,obj
+        if v:IsA("ProximityPrompt") then
+            text=v.ActionText.." "..v.ObjectText
+            obj=v:FindFirstAncestorWhichIsA("BasePart") or v:FindFirstAncestorWhichIsA("Model")
+        elseif v:IsA("TextLabel") or v:IsA("TextButton") then
+            local sign=v:FindFirstAncestorWhichIsA("BillboardGui") or v:FindFirstAncestorWhichIsA("SurfaceGui")
+            if sign then
+                text=v.Text
+                obj=sign.Adornee or sign:FindFirstAncestorWhichIsA("BasePart") or sign:FindFirstAncestorWhichIsA("Model")
+                if obj and obj:IsA("Attachment") then obj=obj.Parent end
+            end
+        elseif v:IsA("Model") or v:IsA("BasePart") then
+            text=v.Name:gsub("(%l)(%u)","%1 %2")
+            obj=v
+        end
+        if text and obj and not seen[obj] and obj:IsDescendantOf(world) and
+            (not player.Character or not obj:IsDescendantOf(player.Character)) then
+            text=string.lower(text)
+            for _,word in ipairs(words) do
+                local match=text:find(word,1,true)
+                if word=="star" then match=text:find("%f[%a]stars?%f[%A]") end
+                if match then seen[obj]=true table.insert(list,obj) break end
+            end
+        end
+    end
+end
 local function nearby(kind)
     local base=anchor()
     local result={}
     if not base or not world.Parent then return result end
     local g=groups[kind]
-    for _,v in ipairs(entries(world,g[1],g[2])) do
+    local list=entries(world,g[1],g[2])
+    if kind=="stars" or kind=="gifts" then landmarks(kind,list) end
+    for _,v in ipairs(list) do
         local p=v:IsA("BasePart") and v or v:FindFirstChild("HumanoidRootPart") or v:FindFirstChildWhichIsA("BasePart",true)
         local hum=v:FindFirstChildOfClass("Humanoid")
         local hp=v:GetAttribute("Health") or v:GetAttribute("HP")
@@ -264,7 +298,7 @@ local function nearby(kind)
         if valid and p and p:IsA("BasePart") then
             local name=v.Name
             if hum and hum.DisplayName~="" then name=hum.DisplayName end
-            table.insert(result,{name=name,pos=p.Position,d=(base.Position-p.Position).Magnitude,part=p})
+            table.insert(result,{name=name,pos=p.Position,d=(base.Position-p.Position).Magnitude,part=p,obj=v})
         end
     end
     table.sort(result,function(a,b) return a.d<b.d end)
@@ -292,22 +326,82 @@ local function halt()
     if moving and moving.Parent then moving:Move(Vector3.zero) end
     moving=nil
 end
-local nextScan,nextClick,inRange=0,0,false
+local nextScan,nextClick=0,0
+local locked,lastJump,pending
+local visited=setmetatable({},{__mode='k'})
+local mark=new("Highlight",gui,{Name="Alvo",Enabled=false,FillTransparency=.9,OutlineColor=rgb("FFCB45"),FillColor=rgb(red)})
+local function clearTarget()
+    locked=nil lastJump=nil mark.Enabled=false mark.Adornee=nil
+end
 local function run(value)
-    nextScan=0 inRange=false
+    nextScan=0 pending=nil clearTarget() table.clear(visited)
     running=value
     if not value then halt() end
     power.Text=value and "Desligar" or "Ligar"
     power.BackgroundColor3=rgb(value and "8D1428" or "B31E38")
     status.Text=value and "Procurando…" or "Desligado"
 end
-local function go(pos)
-    local base,h=anchor()
-    if not base or not h or not pos then status.Text="Destino indisponível" return end
+local function fail(msg)
     run(false)
-    h:MoveTo(pos)
-    moving=h
-    status.Text="Caminhando até o destino"
+    status.Text=msg
+end
+local function travel(pos,obj,distance)
+    local base,h=anchor()
+    if not pos or not base or not h or h.Health<=0 or h.SeatPart then
+        fail("Destino ou personagem indisponível") return false
+    end
+    if not cfg.teleport then
+        h:MoveTo(pos) moving=h status.Text="Indo a pé" return true
+    end
+    halt()
+    local char=player.Character
+    local params=RaycastParams.new()
+    params.FilterType=Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances=obj and {char,obj} or {char}
+    params.RespectCanCollide=true
+    local delta=Vector3.new(base.Position.X-pos.X,0,base.Position.Z-pos.Z)
+    local dir=delta.Magnitude>.1 and delta.Unit or Vector3.new(0,0,1)
+    local side=Vector3.new(-dir.Z,0,dir.X)
+    local landing
+    local height=h.RigType==Enum.HumanoidRigType.R6 and 3 or h.HipHeight+base.Size.Y/2
+    for _,axis in ipairs({dir,side,-side,-dir}) do
+        local test=pos+axis*distance
+        local floor=workspace:Raycast(test+Vector3.new(0,5,0),Vector3.new(0,-27,0),params)
+        if floor and floor.Normal.Y>.65 and floor.Material~=Enum.Material.Water then
+            local center=floor.Position+Vector3.new(0,height+.2,0)
+            local free=not workspace:Raycast(floor.Position+Vector3.new(0,.15,0),Vector3.new(0,height+2,0),params)
+            if free then
+                for _,offset in ipairs({dir,side,-dir,-side}) do
+                    if workspace:Raycast(center,offset*1.4,params) then free=false break end
+                end
+            end
+            if free then landing=center break end
+        end
+    end
+    if not landing then fail("Sem piso livre. Tente ir a pé.") return false end
+    local face=Vector3.new(pos.X,landing.Y,pos.Z)
+    local cf=distance>0 and CFrame.lookAt(landing,face) or CFrame.new(landing)*base.CFrame.Rotation
+    char:PivotTo(cf*base.CFrame:ToObjectSpace(char:GetPivot()))
+    base.AssemblyLinearVelocity=Vector3.zero
+    base.AssemblyAngularVelocity=Vector3.zero
+    pending={base=base,pos=landing,check=os.clock()+.85}
+    lastJump=obj
+    status.Text="Verificando destino…"
+    return true
+end
+local function go(pos,obj)
+    run(false)
+    travel(pos,obj,obj and 5 or 0)
+end
+local function findTarget()
+    local first
+    for _,v in ipairs(nearby("mob")) do
+        if (not enemy or enemy==v.name) and v.d<=cfg.radius then
+            if v.obj==locked then return v end
+            first=first or v
+        end
+    end
+    return first
 end
 power.Activated:Connect(function()
     if running then run(false)
@@ -315,34 +409,49 @@ power.Activated:Connect(function()
     else run(true) end
 end)
 section(1,"FARM AUTOMÁTICO")
-check(1,"farm","Auto ataque","Usa a ferramenta ao entrar no alcance do alvo.")
-check(1,"walk","Andar até os inimigos","Segue o alvo selecionado enquanto o farm estiver ligado.")
-range(1,"radius","Distância de busca",10,500," studs")
-check(1,"click","Auto clicker","Ativa a ferramenta equipada mesmo sem alvo.")
-range(1,"delay","Intervalo entre cliques",3,100," × 0,01 s")
-local setEnemy,collapseEnemy=choice(1,"Inimigo",function() return options("mob") end,function(v) enemy=v end)
+check(1,"farm","Seguir alvo","Marca o inimigo. Clique nele uma vez para enviar os aliados.")
+check(1,"teleport","Teleporte","Ligado: teleporte local. Desligado: andar até o destino.")
+range(1,"radius","Distância de busca",10,2000," studs")
+local setEnemy,collapseEnemy=choice(1,"Inimigo",function() return options("mob") end,function(v) enemy=v clearTarget() end)
 setEnemy("Qualquer inimigo")
+action(1,"Ir até o inimigo selecionado",function()
+    local v=findTarget()
+    if not v then status.Text="Sem alvo no raio de busca" return end
+    go(v.pos,v.obj)
+end)
 action(1,"Atualizar lista de inimigos",function()
     collapseEnemy()
     status.Text=#nearby("mob").." inimigos detectados"
     setEnemy(enemy or "Qualquer inimigo")
 end)
+note(1,"ATTACK envia os aliados. Se aparecer RETREAT, não clique de novo. Para dano bônus, use o botão amarelo do jogo.")
+section(1,"FERRAMENTAS")
+check(1,"click","Auto clicker de ferramenta","Só funciona com Tool. Não pressiona o botão amarelo.")
+range(1,"delay","Intervalo entre cliques",3,100," × 0,01 s")
+
 section(1,"YEN")
-check(1,"collect","Coletar dinheiro","Caminha até moedas que o personagem coleta por contato.")
+check(1,"collect","Coletar dinheiro","Tenta alcançar moedas detectadas. Coleta ainda não confirmada.")
 range(1,"coins","Raio de coleta",5,100," studs")
 local resetPlaces={}
 local function places(i,title,kind,tip)
     section(i,title)
-    local dest
+    local dest,point
     local set,collapse=choice(i,"Local",function() return options(kind) end,function(v) dest=v end)
     local function reset() collapse() dest=nil set("Selecionar") end
     reset()
     table.insert(resetPlaces,reset)
-    action(i,"Andar até o local selecionado",function()
+    action(i,"Ir até o local selecionado",function()
         for _,v in ipairs(nearby(kind)) do
-            if v.name==dest then go(v.pos) return end
+            if v.name==dest then go(v.pos,v.obj) return end
         end
         status.Text="Selecione um local disponível"
+    end)
+    action(i,"Salvar este ponto na sessão",function()
+        local p=anchor()
+        if p then point=p.Position status.Text="Ponto salvo nesta aba" end
+    end)
+    action(i,"Ir ao ponto salvo nesta aba",function()
+        if point then go(point) else status.Text="Salve um ponto primeiro" end
     end)
     note(i,tip)
 end
@@ -381,7 +490,7 @@ action(5,"Salvar minha posição",function()
     local p=anchor()
     if p then saved=p.Position status.Text="Posição salva nesta sessão" end
 end)
-action(5,"Andar até a posição salva",function() go(saved) end)
+action(5,"Ir até a posição salva",function() go(saved) end)
 action(5,"Parar movimento e farm",function() run(false) end)
 section(6,"PAINEL")
 action(6,"Centralizar janela",fit)
@@ -401,41 +510,57 @@ gui.Destroying:Connect(function()
     for _,conn in ipairs(connections) do conn:Disconnect() end
 end)
 local function update()
+    local t=os.clock()
+    if pending then
+        if t<pending.check then return end
+        local jump=pending
+        pending=nil
+        if not jump.base.Parent or (jump.base.Position-jump.pos).Magnitude>10 then
+            fail("Posição mudou. Tente ir a pé.") return
+        end
+        status.Text="Chegou ao destino"
+    end
+    if not running then return end
     if not (cfg.click or cfg.farm or cfg.collect) then run(false) return end
     local p,h=anchor()
-    if not p or not h or h.Health<=0 then status.Text="Aguardando personagem" return end
+    if not p or not h or h.Health<=0 then fail("Personagem indisponível") return end
     local tool=player.Character:FindFirstChildOfClass("Tool")
-    local t=os.clock()
     if t>=nextScan then
-        nextScan=t+.3
-        inRange=false
-        local coin=cfg.collect and nearby("cash")[1]
-        local target
-        if cfg.farm then
-            for _,v in ipairs(nearby("mob")) do
-                if v.d<=cfg.radius and (not enemy or enemy==v.name) then target=v break end
+        nextScan=t+.35
+        local target=cfg.farm and findTarget()
+        if not target or target.obj~=locked then
+            locked=target and target.obj or nil
+            mark.Adornee=locked mark.Enabled=locked~=nil
+        end
+        local coin
+        if cfg.collect then
+            for _,item in ipairs(nearby("cash")) do
+                if not visited[item.obj] and item.d>3 then coin=item break end
             end
         end
-        if coin and coin.d<=cfg.coins and coin.d>1 then
-            h:MoveTo(coin.pos) moving=h status.Text="Coletando Yen"
+        if coin and coin.d<=cfg.coins and coin.d>3 and coin.obj~=lastJump then
+            if travel(coin.pos,coin.obj,0) and cfg.teleport then visited[coin.obj]=true end
         elseif target then
-            inRange=target.d<=7
-            if not inRange and cfg.walk then h:MoveTo(target.pos) moving=h else halt() end
-            status.Text=string.format("%s  ·  %.0f studs",target.name,target.d)
+            if target.d>8 and (not cfg.teleport or target.obj~=lastJump) then
+                travel(target.pos,target.obj,5)
+            else
+                halt()
+                status.Text=string.format("%s · %.0f studs · confira ATTACK",target.name,target.d)
+            end
         else
             halt()
-            status.Text=cfg.farm and "Sem alvo no raio" or (cfg.click and "Clicker ligado" or "Aguardando moedas")
+            status.Text=cfg.farm and "Sem alvo no raio" or (cfg.collect and "Aguardando moedas" or "Clicker ligado")
         end
-        if not tool and (cfg.click or inRange) then status.Text="Nenhuma ferramenta equipada" end
+        if not cfg.farm and cfg.click and not tool then status.Text="Sem Tool. Use o botão amarelo." end
     end
-    if tool and t>=nextClick and (cfg.click or (cfg.farm and inRange)) then
-        nextClick=t+(cfg.click and cfg.delay/100 or .25)
+    if running and not pending and tool and cfg.click and t>=nextClick then
+        nextClick=t+cfg.delay/100
         tool:Activate()
     end
 end
 task.spawn(function()
     while alive and gui.Parent do
-        if running then
+        if running or pending then
             local ok,err=pcall(update)
             if not ok then run(false) status.Text="Erro na ação. Veja o console." warn(err) end
         end
